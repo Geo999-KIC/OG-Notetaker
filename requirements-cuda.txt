@@ -1,0 +1,4 @@
+# Optional NVIDIA CUDA 12 runtime libraries for GPU-accelerated offline Whisper fallback
+# Installed automatically by setup.cmd only when an NVIDIA GPU (nvidia-smi) is detected.
+nvidia-cublas-cu12
+nvidia-cudnn-cu12

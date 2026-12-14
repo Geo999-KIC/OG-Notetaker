@@ -1,0 +1,13 @@
+# Core Windows Meeting Note-Taker dependencies (run setup.cmd to install automatically)
+PyAudioWPatch>=0.2.12.6
+numpy>=2.0.0
+av>=11
+Pillow>=10.0.0
+pystray>=0.19.5
+httpx2>=2.0.0
+ctranslate2>=4.0,<5
+huggingface-hub>=0.21
+tokenizers>=0.13,<1
+tqdm>=4.66
+# faster-whisper is installed by setup.cmd (uses --no-deps automatically on Python 3.15+ if onnxruntime has no wheel)
+# Optional NVIDIA CUDA GPU libraries for offline Whisper fallback are in requirements-cuda.txt
