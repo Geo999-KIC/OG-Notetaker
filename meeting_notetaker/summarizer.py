@@ -22,7 +22,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .config import AppConfig, DEFAULT_CONFIG
+from .config import AppConfig, DEFAULT_CONFIG, write_json_atomic
+from .recorder import recover_recording
+from .minutes import MINUTES_PROMPT, MINUTES_SCHEMA, render_minutes
 from .gemini_client import (
     GeminiMeetingAnalysis,
     analyze_meeting_with_gemini,
@@ -32,7 +34,6 @@ from .gemini_client import (
 from .transcriber import (
     TranscriptResult,
     format_timestamp,
-    format_transcript_text,
     transcribe_session,
 )
 
@@ -198,7 +199,7 @@ def _summarize_with_ollama(
             chunk = transcript_text[idx : idx + chunk_size]
             chunk_prompt = (
                 "Extract all key discussion points, decisions, action items (with owners & deadlines), "
-                "and open questions from this meeting transcript segment. Return ONLY JSON with key "
+                "and open questions. Preserve timestamped verbatim source quotes and speakers. Return ONLY JSON with key "
                 '"segment_notes" (a concise multi-bullet string preserving all concrete facts, names, '
                 "numbers, decisions, and tasks).\n\n"
                 f"Segment:\n{chunk}\n"
@@ -213,13 +214,9 @@ def _summarize_with_ollama(
         "You are an expert executive assistant writing clean, concise, accurate meeting notes.\n"
         "Analyze the transcript carefully. Fix obvious speech-to-text typos in your summary when clear "
         "from context, but NEVER invent facts, decisions, or action items that were not spoken.\n"
-        "Return ONLY valid JSON with these exact keys:\n"
-        '  "suggested_title": string (3 to 7 words describing the actual meeting topic, title case),\n'
-        '  "executive_summary": string (2 to 4 crisp sentences summarizing purpose, outcome, and next steps),\n'
-        '  "key_decisions": list of concise strings (empty list if none were made),\n'
-        '  "action_items": list of objects with keys "owner", "task", "due" (use "You" if the speaker labeled You committed to it, otherwise the person/team mentioned; use "TBD" if no deadline was mentioned; empty list if none),\n'
-        '  "discussion_notes": list of concise thematic bullet strings covering the key topics discussed,\n'
-        '  "open_questions": list of unresolved questions or follow-ups (empty list if none).\n\n'
+        f"{MINUTES_PROMPT}\n"
+        "Return JSON with suggested_title, executive_summary and the following fields:\n"
+        f"{MINUTES_SCHEMA}\n"
         f"Current title: {title}\n\n"
         f"Transcript:\n{text_for_final[:24000]}\n"
     )
@@ -242,10 +239,11 @@ def _heuristic_extract(transcript: TranscriptResult) -> dict[str, Any]:
             "open_questions": [],
         }
 
-    actions: list[dict[str, str]] = []
-    decisions: list[str] = []
-    questions: list[str] = []
-    highlights: list[str] = []
+    actions = []
+    decisions = []
+    questions = []
+    highlights = []
+    risks = []
 
     seen_actions: set[str] = set()
     seen_decisions: set[str] = set()
@@ -258,21 +256,37 @@ def _heuristic_extract(transcript: TranscriptResult) -> dict[str, Any]:
             if len(sent) < 8:
                 continue
 
+            sources = [{"timestamp": ts, "quote": sent}]
+            if re.search(r"\b(blocked by|waiting (?:for|on)|depends on|at risk|pending|delayed by)\b", low):
+                risks.append({"text": sent, "sources": sources})
             if sent.endswith("?") and low not in seen_questions:
                 seen_questions.add(low)
-                questions.append(f"[{ts}] **{seg.speaker}:** {sent}")
+                questions.append({"text": sent, "sources": sources})
 
             if any(p.search(sent) for p in _DECISION_PATTERNS) and low not in seen_decisions:
                 seen_decisions.add(low)
-                decisions.append(f"[{ts}] {sent}")
+                decisions.append({"text": sent, "sources": sources})
 
-            if any(p.search(sent) for p in _ACTION_PATTERNS) and low not in seen_actions:
+            if not sent.endswith("?") and any(p.search(sent) for p in _ACTION_PATTERNS) and low not in seen_actions:
                 seen_actions.add(low)
-                owner = "You" if (seg.speaker == "You" and re.search(r"\b(i['’]?ll|i will)\b", low)) else seg.speaker
-                actions.append({"owner": owner, "task": f"{sent} *(at {ts})*", "due": "TBD"})
+                committed = bool(re.search(r"\bi(?:['’]ll| will)\b", low))
+                deadline = re.search(
+                    r"\b(?:by |before )?(?:today|tomorrow|(?:next )?(?:Monday|Tuesday|Wednesday|Thursday|"
+                    r"Friday|Saturday|Sunday)|next week)\b", sent, re.I
+                )
+                actions.append({
+                    "owner": seg.speaker if committed else "Unassigned",
+                    "task": sent,
+                    "due": deadline.group() if deadline else "TBD",
+                    "sources": sources,
+                    "review": not committed,
+                })
 
         if len(seg.text.split()) >= 5:
-            highlights.append(f"[{ts}] **{seg.speaker}:** {seg.text}")
+            highlights.append({
+                "topic": seg.speaker, "timestamp": ts, "summary": seg.text,
+                "sources": [{"timestamp": ts, "quote": seg.text}],
+            })
 
     total_words = sum(len(s.text.split()) for s in transcript.segments)
     speakers = sorted({s.speaker for s in transcript.segments})
@@ -287,6 +301,7 @@ def _heuristic_extract(transcript: TranscriptResult) -> dict[str, Any]:
         "suggested_title": "",
         "executive_summary": summary,
         "key_decisions": decisions[:12],
+        "risks": risks,
         "action_items": actions[:20],
         "discussion_notes": highlights[:25],
         "open_questions": questions[:12],
@@ -312,10 +327,6 @@ def _resolve_note_title_and_stem(
     return final_title, note_stem
 
 
-def _relative_screenshot_link(session_id: str, filename: str) -> str:
-    return f"../screenshots/{session_id}/{filename}"
-
-
 def generate_markdown_notes(
     transcript: TranscriptResult,
     use_ollama: bool = True,
@@ -326,7 +337,7 @@ def generate_markdown_notes(
 ) -> Path:
     """Create a structured Markdown note file from a local TranscriptResult."""
     config.ensure_dirs()
-    transcript_text = format_transcript_text(transcript.segments)
+    transcript_text = transcript.render_text()
 
     extracted: dict[str, Any] | None = None
     engine = "offline-heuristic"
@@ -376,86 +387,29 @@ def generate_markdown_notes(
         "",
         f"# {final_title}",
         "",
+        *([f"> **{transcript.gap_warning}**"] if transcript.missing_ranges else []),
+        *([f"> **{transcript.language_warning}**"] if transcript.language_warning else []),
+        "",
+        "## Executive Summary",
+        str(extracted.get("executive_summary", "")).strip() or "_No summary generated._",
+        "",
+    ]
+    lines.extend(render_minutes(transcript, extracted, valid_shots))
+
+    lines.extend([
+        "",
         "## Meeting Details",
         f"- **Date:** {transcript.started_at or date_display}",
         f"- **Platform:** {transcript.platform}",
         f"- **Duration:** {_format_duration_human(transcript.duration_seconds)}",
         f"- **Transcript:** `{transcript.txt_path.name}`",
-        "",
-        "## Executive Summary",
-        str(extracted.get("executive_summary", "")).strip() or "_No summary generated._",
-        "",
-        "## Action Items",
-    ]
-
-    action_items = extracted.get("action_items") or []
-    if action_items:
-        for item in action_items:
-            if isinstance(item, dict):
-                owner = str(item.get("owner") or "Unassigned").strip()
-                task = str(item.get("task") or "").strip()
-                due = str(item.get("due") or "TBD").strip()
-                if task:
-                    lines.append(f"- [ ] **[{owner}]** {task} *(Due: {due})*")
-            elif str(item).strip():
-                lines.append(f"- [ ] {str(item).strip()}")
-    else:
-        lines.append("- _No explicit action items detected._")
-
-    lines.extend(["", "## Key Decisions"])
-    decisions = extracted.get("key_decisions") or []
-    if decisions:
-        for d in decisions:
-            if str(d).strip():
-                lines.append(f"- {str(d).strip()}")
-    else:
-        lines.append("- _No explicit decisions detected._")
-
-    lines.extend(["", "## Open Questions & Follow-Ups"])
-    questions = extracted.get("open_questions") or []
-    if questions:
-        for q in questions:
-            if str(q).strip():
-                lines.append(f"- {str(q).strip()}")
-    else:
-        lines.append("- _None detected._")
-
-    lines.extend(["", "## Discussion Notes"])
-    notes = extracted.get("discussion_notes") or []
-    if notes:
-        for n in notes:
-            if str(n).strip():
-                lines.append(f"- {str(n).strip()}")
-    else:
-        lines.append("- _No discussion notes captured._")
-
-    if valid_shots:
-        # Cap offline fallback notes to at most 6 evenly sampled key screenshots
-        import numpy as np
-
-        if len(valid_shots) > 6:
-            idxs = np.linspace(0, len(valid_shots) - 1, num=6, dtype=int)
-            display_shots = [valid_shots[int(i)] for i in idxs]
-        else:
-            display_shots = valid_shots
-
-        lines.extend(["", "## Sampled Screen Slides (Offline Fallback)"])
-        for shot in display_shots:
-            ts_label = str(shot.get("timestamp_label", "00:00"))
-            fname = str(shot["filename"])
-            win = str(shot.get("window_title") or "").strip()
-            caption = f"Screen at {ts_label}" + (f" ({win})" if win else "")
-            rel = _relative_screenshot_link(transcript.session_id, fname)
-            lines.append(f"### [{ts_label}] {win or 'Captured Screen'}")
-            lines.append(f"![{caption}]({rel})")
-            lines.append("")
-
+    ])
     lines.extend(
         [
             "",
-            "## Full Transcript",
+            "## Partial Transcript" if transcript.missing_ranges else "## Full Transcript",
             "<details>",
-            "<summary>Click to expand full timestamped transcript</summary>",
+            "<summary>Click to expand timestamped transcript</summary>",
             "",
             "```text",
             transcript_text.rstrip("\n"),
@@ -492,16 +446,11 @@ def generate_markdown_from_gemini(
     )
 
     screenshots_meta = meta.get("screenshots") or []
-    shots_by_name: dict[str, dict[str, Any]] = {
-        str(s["filename"]): s
-        for s in screenshots_meta
-        if s.get("filename") and Path(str(s.get("path", ""))).exists()
-    }
-    referenced_files: set[str] = set()
+    shot_count = sum(1 for s in screenshots_meta if s.get("path") and Path(s["path"]).is_file())
 
     date_display = tr.started_at[:10] if tr.started_at else datetime.now().strftime("%Y-%m-%d")
     generated_at = datetime.now().astimezone().isoformat(timespec="seconds")
-    transcript_text = format_transcript_text(tr.segments)
+    transcript_text = tr.render_text()
 
     lines: list[str] = [
         "---",
@@ -512,25 +461,29 @@ def generate_markdown_from_gemini(
         f"duration_seconds: {tr.duration_seconds}",
         f"session_id: {tr.session_id}",
         f"summary_engine: gemini:{analysis.model_used}",
+        f'transcript_engine: "{tr.model}"',
         f"speakers_count: {len(analysis.participants)}",
-        f"screenshots_count: {len(shots_by_name)}",
+        f"screenshots_count: {shot_count}",
         f"generated_at: {generated_at}",
         "---",
         "",
         f"# {final_title}",
         "",
-        "## Meeting Details",
-        f"- **Date:** {tr.started_at or date_display}",
-        f"- **Platform:** {tr.platform}",
-        f"- **Language:** {tr.language}",
-        f"- **Duration:** {_format_duration_human(tr.duration_seconds)}",
-        f"- **Engine:** Gemini (`{analysis.model_used}`, audio + {len(shots_by_name)} screenshot(s))",
-        f"- **Transcript:** `{tr.txt_path.name}`",
+        *([f"> **{tr.gap_warning}**"] if tr.missing_ranges else []),
+        *([f"> **{tr.language_warning}**"] if tr.language_warning else []),
         "",
         "## Executive Summary",
         analysis.executive_summary or "_No summary generated._",
         "",
     ]
+
+    lines.extend(render_minutes(tr, {
+        "action_items": analysis.action_items,
+        "key_decisions": analysis.key_decisions,
+        "risks": analysis.risks,
+        "open_questions": analysis.open_questions,
+        "discussion_notes": analysis.discussion_notes,
+    }, screenshots_meta))
 
     if analysis.participants:
         lines.append("## Participants & Identified Speakers")
@@ -543,67 +496,22 @@ def generate_markdown_from_gemini(
                 lines.append(f"- **{label}** ({ident}){detail}")
         lines.append("")
 
-    lines.append("## Action Items")
-    if analysis.action_items:
-        for item in analysis.action_items:
-            if isinstance(item, dict):
-                owner = str(item.get("owner") or "Unassigned").strip()
-                task = str(item.get("task") or "").strip()
-                due = str(item.get("due") or "TBD").strip()
-                if task:
-                    lines.append(f"- [ ] **[{owner}]** {task} *(Due: {due})*")
-            elif str(item).strip():
-                lines.append(f"- [ ] {str(item).strip()}")
-    else:
-        lines.append("- _No explicit action items detected._")
-
-    lines.extend(["", "## Key Decisions"])
-    if analysis.key_decisions:
-        for d in analysis.key_decisions:
-            lines.append(f"- {d}")
-    else:
-        lines.append("- _No explicit decisions detected._")
-
-    lines.extend(["", "## Open Questions & Follow-Ups"])
-    if analysis.open_questions:
-        for q in analysis.open_questions:
-            lines.append(f"- {q}")
-    else:
-        lines.append("- _None detected._")
-
-    lines.extend(["", "## Discussion Notes & Visual Context"])
-    if analysis.discussion_notes:
-        for note in analysis.discussion_notes:
-            if isinstance(note, dict):
-                topic = str(note.get("topic") or "Discussion").strip()
-                ts = str(note.get("timestamp") or "").strip()
-                summary = str(note.get("summary") or "").strip()
-                shot_file = str(note.get("screenshot_file") or "").strip()
-                visual_ctx = str(note.get("visual_context") or "").strip()
-
-                ts_prefix = f"[{ts}] " if ts else ""
-                lines.append(f"### {ts_prefix}{topic}")
-                if summary:
-                    lines.append(summary)
-                if visual_ctx:
-                    lines.append(f"> **On screen:** {visual_ctx}")
-                if shot_file and shot_file in shots_by_name:
-                    referenced_files.add(shot_file)
-                    rel = _relative_screenshot_link(tr.session_id, shot_file)
-                    lines.append("")
-                    lines.append(f"![{topic} ({ts or shot_file})]({rel})")
-                lines.append("")
-            elif str(note).strip():
-                lines.append(f"- {str(note).strip()}")
-    else:
-        lines.append("- _No discussion notes captured._")
-
+    lines.extend([
+        "",
+        "## Meeting Details",
+        f"- **Date:** {tr.started_at or date_display}",
+        f"- **Platform:** {tr.platform}",
+        f"- **Language:** {tr.language}",
+        f"- **Duration:** {_format_duration_human(tr.duration_seconds)}",
+        f"- **Engine:** Gemini (`{analysis.model_used}`, {shot_count} screenshot(s) saved)",
+        f"- **Transcript:** `{tr.txt_path.name}`",
+    ])
     lines.extend(
         [
             "",
-            "## Full Speaker-Attributed Transcript",
+            "## Partial Transcript" if tr.missing_ranges else "## Full Speaker-Attributed Transcript",
             "<details>",
-            "<summary>Click to expand full timestamped transcript</summary>",
+            "<summary>Click to expand timestamped transcript</summary>",
             "",
             "```text",
             transcript_text.rstrip("\n"),
@@ -638,10 +546,14 @@ def process_recording_session(
     3. Offline fallback: Local RTX 4050 Whisper -> Ollama (if installed) -> Heuristic.
     Compresses raw WAVs to a compact stereo MP3 archive afterward to save >90% disk.
     """
+    recover_recording(meta_path)
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     screenshots_meta = meta.get("screenshots") or []
     has_gemini_key = bool(use_gemini and config.get_gemini_api_key())
     note_path: Path | None = None
+
+    if meta.get("transcript_retry") and use_gemini and not has_gemini_key:
+        raise ValueError("Configure Gemini to retry missing intervals, or use --no-gemini for a full local transcription.")
 
     if has_gemini_key:
         try:
@@ -656,7 +568,12 @@ def process_recording_session(
                 auto_title=auto_title,
                 config=config,
             )
+            if analysis.transcript.missing_ranges:
+                print(analysis.transcript.gap_warning)
+                return note_path
         except Exception as exc:
+            if json.loads(meta_path.read_text(encoding="utf-8")).get("transcript_retry"):
+                raise
             logging.warning("Gemini audio processing failed (%s); falling back to local Whisper.", exc)
             print(f"Gemini audio failed ({exc}); running fast local RTX 4050 Whisper...")
 
@@ -695,6 +612,11 @@ def process_recording_session(
                 screenshots=screenshots_meta,
                 config=config,
             )
+
+    if meta.get("recording_pending") or meta.get("transcript_retry"):
+        meta.pop("recording_pending", None)
+        meta.pop("transcript_retry", None)
+        write_json_atomic(meta_path, meta)
 
     if archive_audio:
         try:

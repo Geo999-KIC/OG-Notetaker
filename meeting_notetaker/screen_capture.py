@@ -1,9 +1,4 @@
-"""Change-detected meeting screenshot capture synchronized with audio recording.
-
-Monitors the primary screen while a meeting is being recorded and saves crisp,
-timestamped JPEG keyframes only when meaningful visual changes occur (new slide,
-shared document, chart, or drawing) while skipping sensitive password managers.
-"""
+"""Capture stable presentation frames and manual bookmarks at native resolution."""
 
 from __future__ import annotations
 
@@ -14,6 +9,9 @@ import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Callable
+
+from .capture_area import CaptureArea, monitors
 
 import numpy as np
 from PIL import Image, ImageGrab
@@ -36,6 +34,7 @@ class CapturedScreenshot:
     filename: str
     path: str
     window_title: str
+    kind: str = "auto"
 
 
 def _get_foreground_window_title() -> str:
@@ -71,7 +70,7 @@ def _format_file_timestamp(seconds: float) -> tuple[str, str]:
 
 
 def _thumb_array(img: Image.Image) -> np.ndarray:
-    small = img.convert("L").resize((64, 36), Image.Resampling.BILINEAR)
+    small = img.convert("L").resize((256, 144), Image.Resampling.BILINEAR)
     return np.asarray(small, dtype=np.float32)
 
 
@@ -80,14 +79,11 @@ def compute_frame_diff(prev_thumb: np.ndarray, curr_thumb: np.ndarray) -> float:
     return float(np.mean(np.abs(curr_thumb - prev_thumb)) / 255.0)
 
 
-def _save_resized_jpeg(img: Image.Image, out_path: Path, max_width: int = 1280, quality: int = 80) -> None:
-    rgb = img.convert("RGB")
-    if rgb.width > max_width:
-        ratio = max_width / float(rgb.width)
-        new_h = max(1, int(round(rgb.height * ratio)))
-        rgb = rgb.resize((max_width, new_h), Image.Resampling.LANCZOS)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    rgb.save(str(out_path), format="JPEG", quality=quality, optimize=True)
+def _changed(previous: np.ndarray, current: np.ndarray, threshold: float) -> bool:
+    # Compare 16x16 tiles as well as the whole screen to retain small drawing edits.
+    delta = np.abs(current - previous) / 255.0
+    tiles = delta.reshape(9, 16, 16, 16).mean(axis=(1, 3))
+    return bool(delta.mean() >= threshold or tiles.max() >= 0.14)
 
 
 class ScreenCaptureMonitor:
@@ -97,10 +93,12 @@ class ScreenCaptureMonitor:
         self,
         output_dir: Path,
         start_monotonic: float,
-        interval_seconds: float = 4.0,
-        min_gap_seconds: float = 10.0,
-        change_threshold: float = 0.06,
+        interval_seconds: float = 1.0,
+        min_gap_seconds: float = 2.0,
+        change_threshold: float = 0.025,
         max_screenshots: int = 120,
+        area: CaptureArea = CaptureArea(),
+        on_warning: Callable[[str], None] | None = None,
     ) -> None:
         self.output_dir = output_dir
         self.start_monotonic = start_monotonic
@@ -112,7 +110,12 @@ class ScreenCaptureMonitor:
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
-        self._last_thumb: np.ndarray | None = None
+        self.area = area
+        self.on_warning = on_warning
+        self.paused = False
+        self._last_sample: np.ndarray | None = None
+        self._saved: list[np.ndarray] = []
+        self._auto_count = 0
         self._last_saved_monotonic: float = 0.0
         self.captures: list[CapturedScreenshot] = []
 
@@ -128,58 +131,72 @@ class ScreenCaptureMonitor:
         with self._lock:
             return list(self.captures)
 
-    def capture_now(self, force: bool = True) -> CapturedScreenshot | None:
-        """Grab one frame; save if forced or if screen changed above threshold."""
+    def set_paused(self, paused: bool) -> None:
+        with self._lock:
+            self.paused = paused
+            self._last_sample = None
+
+    def capture_now(self, force: bool = True, kind: str = "manual") -> CapturedScreenshot | None:
         try:
-            title = _get_foreground_window_title()
-            if _should_skip_window(title):
-                return None
-
-            img = ImageGrab.grab(all_screens=False)
-            now = time.monotonic()
-            thumb = _thumb_array(img)
-
             with self._lock:
-                if len(self.captures) >= self.max_screenshots and not force:
+                if self.paused or self._stop_event.is_set():
                     return None
-
-                should_save = force or self._last_thumb is None
-                if not should_save and self._last_thumb is not None:
-                    elapsed_since_last = now - self._last_saved_monotonic
-                    if elapsed_since_last >= self.min_gap_seconds:
-                        diff = compute_frame_diff(self._last_thumb, thumb)
-                        should_save = diff >= self.change_threshold
-
-                if not should_save:
-                    return None
-
-                elapsed = max(0.0, now - self.start_monotonic)
-                file_ts, label_ts = _format_file_timestamp(elapsed)
-                filename = f"{file_ts}.jpg"
-                out_path = self.output_dir / filename
-                # Avoid rare collision on rapid manual snaps
-                suffix = 1
-                while out_path.exists():
-                    filename = f"{file_ts}_{suffix}.jpg"
-                    out_path = self.output_dir / filename
-                    suffix += 1
-
-                _save_resized_jpeg(img, out_path)
-                self._last_thumb = thumb
-                self._last_saved_monotonic = now
-
-                cap = CapturedScreenshot(
-                    timestamp_seconds=round(elapsed, 2),
-                    timestamp_label=label_ts,
-                    filename=filename,
-                    path=str(out_path),
-                    window_title=title,
-                )
-                self.captures.append(cap)
-                return cap
-        except Exception:
-            logging.debug("Screen capture tick skipped", exc_info=True)
+                return self._capture(force, kind)
+        except Exception as exc:
+            logging.warning("Screen capture paused", exc_info=True)
+            self.set_paused(True)
+            if self.on_warning:
+                self.on_warning(f"{exc}. Check the capture area and resume screenshots.")
             return None
+
+    def _capture(self, force: bool, kind: str) -> CapturedScreenshot | None:
+        title = _get_foreground_window_title()
+        if _should_skip_window(title):
+            self._last_sample = None
+            return None
+
+        bounds = self.area.bounds(monitors())
+        img = ImageGrab.grab(bbox=bounds, all_screens=True)
+        if self.area.bounds(monitors()) != bounds:
+            raise ValueError("Display layout changed during capture")
+        if _should_skip_window(_get_foreground_window_title()):
+            self._last_sample = None
+            return None
+        now = time.monotonic()
+        elapsed = max(0.0, now - self.start_monotonic)
+        thumb = _thumb_array(img)
+        previous = self._last_sample
+        self._last_sample = thumb
+        if not force:
+            if previous is None or _changed(previous, thumb, 0.012):
+                return None
+            if now - self._last_saved_monotonic < self.min_gap_seconds:
+                return None
+            # Allow an additional hour's worth of frames for each hour of a long call.
+            if self._auto_count >= self.max_screenshots * (1 + int(elapsed // 3600)):
+                return None
+            if any(not _changed(old, thumb, self.change_threshold) for old in reversed(self._saved)):
+                return None
+            kind = "auto"
+
+        file_ts, label_ts = _format_file_timestamp(elapsed)
+        stem = file_ts if kind == "auto" else f"{file_ts}_{kind}"
+        path = self.output_dir / f"{stem}.jpg"
+        suffix = 1
+        while path.exists():
+            path = self.output_dir / f"{stem}_{suffix}.jpg"
+            suffix += 1
+
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        img.convert("RGB").save(path, format="JPEG", quality=94, subsampling=0)
+        self._last_saved_monotonic = now
+        self._saved.append(thumb)
+        self._saved = self._saved[-240:]
+        if not force:
+            self._auto_count += 1
+        cap = CapturedScreenshot(round(elapsed, 2), label_ts, path.name, str(path), "", kind)
+        self.captures.append(cap)
+        return cap
 
     def _run_loop(self) -> None:
         # Capture initial screen shortly after recording starts

@@ -8,6 +8,8 @@ are uploaded and embedded natively inside each synced Notion page.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
+import json
 import logging
 import mimetypes
 import re
@@ -18,7 +20,7 @@ from typing import Any
 
 import httpx2 as httpx
 
-from .config import AppConfig, DEFAULT_CONFIG
+from .config import AppConfig, DEFAULT_CONFIG, write_json_atomic
 
 NOTION_API_BASE = "https://api.notion.com/v1"
 NOTION_VERSION = "2022-06-28"
@@ -91,7 +93,7 @@ def _chunk_text(text: str, limit: int = MAX_RICH_TEXT_LEN) -> list[str]:
         if split_at <= 0:
             split_at = limit
         chunks.append(remaining[:split_at])
-        remaining = remaining[split_at:].lstrip("\n")
+        remaining = remaining[split_at:]
     return chunks
 
 
@@ -162,21 +164,25 @@ def _request_with_retry(
     method: str,
     url: str,
     retries: int = 2,
+    rate_limit_only: bool = False,
     **kwargs: Any,
 ) -> httpx.Response:
-    """Execute a Notion HTTP request with automatic retry on 429 / 5xx / transient network errors."""
+    """For page creation and appends only retry explicit rate-limit rejections."""
     last_exc: Exception | None = None
     for attempt in range(retries + 1):
         try:
             resp = client.request(method, url, **kwargs)
-            if resp.status_code in (429, 500, 502, 503, 504) and attempt < retries:
+            retryable = resp.status_code == 429 or (
+                not rate_limit_only and resp.status_code in (500, 502, 503, 504)
+            )
+            if retryable and attempt < retries:
                 retry_after = float(resp.headers.get("retry-after", "1.5") or "1.5")
                 time.sleep(min(retry_after, 5.0))
                 continue
             return resp
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
             last_exc = exc
-            if attempt < retries:
+            if not rate_limit_only and attempt < retries:
                 time.sleep(1.5 * (attempt + 1))
                 continue
             raise
@@ -251,7 +257,7 @@ def _upload_images_parallel(
             try:
                 uploaded_map[path] = fut.result()
             except Exception as exc:
-                logging.warning("Skipping Notion image upload for %s: %s", path.name, exc)
+                raise RuntimeError(f"Notion image upload failed for {path.name}: {exc}") from exc
     return uploaded_map
 
 
@@ -297,12 +303,16 @@ def build_notion_blocks_from_markdown(
     uploaded_map: dict[Path, str] = {}
     if upload_images and api_key:
         to_upload: list[Path] = []
+        fenced = False
         for raw_line in lines:
+            if raw_line.strip().startswith("```"):
+                fenced = not fenced
             m = _IMAGE_RE.match(raw_line.strip())
-            if m:
+            if m and not fenced:
                 resolved = (note_path.parent / m.group(2).strip()).resolve()
-                if resolved.exists() and resolved.is_file():
-                    to_upload.append(resolved)
+                if not resolved.is_file():
+                    raise FileNotFoundError(f"Referenced image missing: {resolved.name}")
+                to_upload.append(resolved)
         if to_upload:
             if client is not None:
                 uploaded_map = _upload_images_parallel(to_upload, api_key, client)
@@ -347,23 +357,18 @@ def build_notion_blocks_from_markdown(
                         for chunk in _chunk_text(full_code)
                     ]
                     if in_details or "transcript" in current_section:
-                        # Notion allows up to 100 children inside a toggle block
-                        blocks.append(
-                            {
-                                "object": "block",
-                                "type": "toggle",
+                        title = "Partial Transcript" if "partial" in current_section else "Full Speaker-Attributed Transcript"
+                        for offset in range(0, len(code_blocks), 35):
+                            label = title
+                            if len(code_blocks) > 35:
+                                label += f" · Part {offset // 35 + 1}"
+                            blocks.append({
+                                "object": "block", "type": "toggle",
                                 "toggle": {
-                                    "rich_text": [
-                                        {
-                                            "type": "text",
-                                            "text": {"content": "Full Speaker-Attributed Transcript"},
-                                            "annotations": {"bold": True},
-                                        }
-                                    ],
-                                    "children": code_blocks[:90],
+                                    "rich_text": _parse_inline_rich_text(f"**{label}**"),
+                                    "children": code_blocks[offset:offset + 35],
                                 },
-                            }
-                        )
+                            })
                     else:
                         blocks.extend(code_blocks)
             i += 1
@@ -437,6 +442,39 @@ def build_notion_blocks_from_markdown(
                 if caption:
                     img_obj["caption"] = _parse_inline_rich_text(caption)
                 blocks.append({"object": "block", "type": "image", "image": img_obj})
+            i += 1
+            continue
+
+        if stripped.startswith("> **Source**"):
+            sources = []
+            while i < len(lines) and lines[i].strip().startswith("> **Source**"):
+                excerpt = lines[i].strip().removeprefix("> **Source**").lstrip(" ·")
+                sources.append({
+                    "object": "block", "type": "quote",
+                    "quote": {"rich_text": _parse_inline_rich_text(excerpt)},
+                })
+                i += 1
+            for offset in range(0, len(sources), 35):
+                blocks.append({
+                    "object": "block", "type": "toggle",
+                    "toggle": {
+                        "rich_text": _parse_inline_rich_text("Transcript evidence"),
+                        "children": sources[offset:offset + 35],
+                    },
+                })
+            continue
+
+        if stripped.startswith("> **Needs review**") or (
+            current_section == "risks & dependencies" and stripped.startswith("- ")
+        ):
+            blocks.append({
+                "object": "block", "type": "callout",
+                "callout": {
+                    "rich_text": _parse_inline_rich_text(stripped[2:]),
+                    "icon": {"type": "emoji", "emoji": "⚠️"},
+                    "color": "yellow_background",
+                },
+            })
             i += 1
             continue
 
@@ -516,6 +554,11 @@ def build_notion_blocks_from_markdown(
             }
         )
         i += 1
+
+    if any(line.strip() == "## Discussion Chapters" for line in lines):
+        blocks.insert(0, {
+            "object": "block", "type": "table_of_contents", "table_of_contents": {"color": "gray"}
+        })
 
     extracted_meta = {
         "title": title_from_h1 or note_path.stem,
@@ -652,6 +695,24 @@ def check_notion_connection(config: AppConfig = DEFAULT_CONFIG) -> tuple[bool, s
     return True, f"Notion auto-sync is READY! ({bot_name} -> Parent page {clean_page})"
 
 
+def _block_batches(blocks: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Bound both serialized payload and nested block count on long transcripts."""
+    batches = [[]]
+    size = 0
+    count = 0
+    for block in blocks:
+        weight = len(json.dumps(block).encode("utf-8"))
+        children = len(block[block["type"]].get("children", []))
+        if batches[-1] and (len(batches[-1]) >= MAX_BLOCKS_PER_CALL
+                            or size + weight > 420000 or count + children + 1 > 900):
+            batches.append([])
+            count = size = 0
+        batches[-1].append(block)
+        size += weight
+        count += 1 + children
+    return batches
+
+
 def sync_markdown_note_to_notion(
     note_path: Path,
     config: AppConfig = DEFAULT_CONFIG,
@@ -665,6 +726,21 @@ def sync_markdown_note_to_notion(
     parent_page_id = config.get_notion_parent_page_id()
     if not db_id and not parent_page_id:
         raise ValueError("Set NOTION_DATABASE_ID or NOTION_PARENT_PAGE_ID in .env.")
+
+    # Keep acknowledged writes across retries, including a failure after page creation.
+    fm, body = _parse_frontmatter(note_path.read_text(encoding="utf-8"))
+    local_url = fm.pop("notion_url", None)
+    fm.pop("generated_at", None)
+    identity = json.dumps([db_id, parent_page_id, fm, body.rstrip()], sort_keys=True)
+    digest = hashlib.sha256(identity.encode()).hexdigest()
+    checkpoint = note_path.with_suffix(".notion.json")
+    state = json.loads(checkpoint.read_text(encoding="utf-8")) if checkpoint.exists() else {}
+    if state.get("digest") != digest:
+        state = {}
+    if state.get("complete"):
+        if state["url"] and local_url != state["url"]:
+            _record_notion_url_in_frontmatter(note_path, state["url"])
+        return NotionSyncResult(state["page_id"], state["url"], state["images"])
 
     with httpx.Client() as client:
         meta, blocks, uploaded_images = build_notion_blocks_from_markdown(
@@ -701,51 +777,44 @@ def sync_markdown_note_to_notion(
                 }
             }
 
-        first_batch = blocks[:MAX_BLOCKS_PER_CALL]
-        remaining_blocks = blocks[MAX_BLOCKS_PER_CALL:]
-
-        create_payload: dict[str, Any] = {
-            "parent": parent_obj,
-            "icon": {"type": "emoji", "emoji": "📝"},
-            "properties": properties_obj,
-            "children": first_batch,
-        }
-
-        resp = _request_with_retry(
-            client,
-            "POST",
-            f"{NOTION_API_BASE}/pages",
-            headers=_notion_headers(api_key, json_body=True),
-            json=create_payload,
-            timeout=45.0,
-        )
-        if resp.status_code >= 400:
-            raise RuntimeError(f"Notion page creation failed ({resp.status_code}): {resp.text[:300]}")
-
-        data = resp.json()
-        page_id = str(data["id"])
-        url = str(data.get("url", ""))
-
-        # Append remaining blocks in batches of 95 for very long meetings
-        for offset in range(0, len(remaining_blocks), MAX_BLOCKS_PER_CALL):
-            chunk = remaining_blocks[offset : offset + MAX_BLOCKS_PER_CALL]
-            append_resp = _request_with_retry(
-                client,
-                "PATCH",
-                f"{NOTION_API_BASE}/blocks/{page_id}/children",
-                headers=_notion_headers(api_key, json_body=True),
-                json={"children": chunk},
+        batches = _block_batches(blocks)
+        if not state:
+            resp = _request_with_retry(
+                client, "POST", f"{NOTION_API_BASE}/pages", rate_limit_only=True,
+                headers=_notion_headers(api_key),
+                json={
+                    "parent": parent_obj,
+                    "icon": {"type": "emoji", "emoji": "📝"},
+                    "properties": properties_obj,
+                    "children": batches[0],
+                },
                 timeout=45.0,
             )
-            if append_resp.status_code >= 400:
-                logging.warning(
-                    "Notion block append warning (%s): %s",
-                    append_resp.status_code,
-                    append_resp.text[:200],
+            if resp.status_code >= 400:
+                raise RuntimeError(f"Notion page creation failed ({resp.status_code}): {resp.text[:300]}")
+            data = resp.json()
+            state = {
+                "digest": digest, "page_id": str(data["id"]), "url": str(data.get("url") or ""),
+                "next_batch": 1, "images": uploaded_images,
+            }
+            write_json_atomic(checkpoint, state)
+
+        page_id, url = state["page_id"], state["url"]
+        for index in range(state["next_batch"], len(batches)):
+            response = _request_with_retry(
+                client, "PATCH", f"{NOTION_API_BASE}/blocks/{page_id}/children", rate_limit_only=True,
+                headers=_notion_headers(api_key), json={"children": batches[index]}, timeout=45.0,
+            )
+            if response.status_code >= 400:
+                raise RuntimeError(
+                    f"Notion page incomplete ({response.status_code}). Retry sync to resume at batch {index + 1}."
                 )
+            state["next_batch"] = index + 1
+            write_json_atomic(checkpoint, state)
 
     if url:
         _record_notion_url_in_frontmatter(note_path, url)
-
+    state["complete"] = True
+    write_json_atomic(checkpoint, state)
     print(f"Synced to Notion ({uploaded_images} screenshot(s)): {url}")
     return NotionSyncResult(page_id=page_id, url=url, uploaded_images=uploaded_images)

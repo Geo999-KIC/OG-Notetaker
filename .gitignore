@@ -1,0 +1,21 @@
+# Secrets & local environment
+.env
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Machine-specific shortcuts, rules & build exports
+*.lnk
+*.zip
+dist/
+RULES.md
+
+# Local meeting data & cached models
+recordings/
+screenshots/
+transcripts/
+notes/
+models/
+logs/
+tray_settings.json

@@ -11,6 +11,7 @@ import urllib.request
 from pathlib import Path
 
 from .audio_devices import list_audio_devices
+from .capture_area import enable_dpi_awareness
 from .config import DEFAULT_CONFIG
 from .gemini_client import GEMINI_API_BASE
 from .notion_sync import check_notion_connection, sync_markdown_note_to_notion
@@ -91,6 +92,8 @@ def _cmd_sync_notion(args: argparse.Namespace) -> int:
 
 
 def _cmd_record(args: argparse.Namespace) -> int:
+    if not args.no_screen:
+        enable_dpi_awareness()
     session = record_meeting(
         title=args.title,
         platform=args.platform,
@@ -121,6 +124,9 @@ def _cmd_record(args: argparse.Namespace) -> int:
         archive_audio=not args.keep_wav,
         config=DEFAULT_CONFIG,
     )
+    if json.loads(session.meta_path.read_text(encoding="utf-8")).get("transcript_retry"):
+        print(f"Retry missing intervals with: python -m meeting_notetaker transcribe \"{session.meta_path}\"")
+        return 1
     if not args.no_notion and DEFAULT_CONFIG.get_notion_api_key():
         try:
             sync_markdown_note_to_notion(note_path, config=DEFAULT_CONFIG)

@@ -2,11 +2,33 @@
 
 from __future__ import annotations
 
+import json
 import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def write_json_atomic(path: Path, payload: dict) -> None:
+    """Keep the previous file readable until the replacement is complete."""
+    with tempfile.NamedTemporaryFile(
+        dir=path.parent, mode="w", encoding="utf-8", delete=False
+    ) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(payload, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        except BaseException:
+            stream.close()
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def read_dotenv_values(env_path: Path) -> dict[str, str]:
@@ -81,6 +103,17 @@ class AppConfig:
             return env_model
         dotenv = read_dotenv_values(self.env_file)
         return dotenv.get("MEETING_GEMINI_MODEL", "").strip() or self.gemini_model
+
+    def get_transcript_model(self) -> str | None:
+        """Optional model override for the audio-only pass of long meetings."""
+        name = "MEETING_GEMINI_TRANSCRIPT_MODEL"
+        value = os.environ.get(name, "").strip() or read_dotenv_values(self.env_file).get(name, "")
+        return value.strip() or None
+
+    def get_project_terms(self) -> str:
+        name = "MEETING_PROJECT_TERMS"
+        terms = os.environ.get(name, "").strip() or read_dotenv_values(self.env_file).get(name, "")
+        return terms.strip()[:600]
 
     def get_notion_api_key(self) -> str | None:
         """Read NOTION_API_KEY live from environment or local .env file."""

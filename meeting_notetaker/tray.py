@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wintypes
+import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
@@ -22,7 +23,8 @@ from typing import Any
 import pystray
 from PIL import Image, ImageDraw
 
-from .config import DEFAULT_CONFIG
+from .capture_area import CaptureArea, choose_region, enable_dpi_awareness, monitors
+from .config import DEFAULT_CONFIG, write_json_atomic
 from .notion_sync import sync_markdown_note_to_notion
 from .recorder import record_meeting
 from .summarizer import process_recording_session
@@ -202,6 +204,33 @@ def _make_icon_image(state: str) -> Image.Image:
     return img
 
 
+class CaptureKeys(threading.Thread):
+    """Register capture commands only for the duration of screen recording."""
+
+    def __init__(self, callback: Any):
+        super().__init__(daemon=True)
+        self.callback = callback
+        self.registered: dict[int, str] = {}
+        self.stop_event = threading.Event()
+        self.ready = threading.Event()
+
+    def run(self) -> None:
+        user = ctypes.windll.user32
+        msg = wintypes.MSG()
+        for key, kind in zip("SBAP", ("manual", "bookmark", "action", "pause")):
+            if user.RegisterHotKey(None, ord(key), MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, ord(key)):
+                self.registered[ord(key)] = kind
+        self.ready.set()
+        try:
+            while not self.stop_event.wait(0.08):
+                while user.PeekMessageW(ctypes.byref(msg), None, WM_HOTKEY, WM_HOTKEY, 1):
+                    if msg.wParam in self.registered:
+                        self.callback(self.registered[msg.wParam])
+        finally:
+            for key in self.registered:
+                user.UnregisterHotKey(None, key)
+
+
 class HotkeyListener(threading.Thread):
     """Native Win32 global hotkey thread (no admin rights required)."""
 
@@ -248,12 +277,52 @@ class HotkeyListener(threading.Thread):
             ctypes.windll.user32.PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0)
 
 
+def _pending_recordings() -> dict[Path, str]:
+    pending = {}
+    for path in sorted(DEFAULT_CONFIG.recordings_dir.glob("*_meta.json"), reverse=True):
+        try:
+            meta = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(meta, dict):
+                continue
+            if meta.get("transcript_retry"):
+                action = "Retry missing transcript"
+            elif meta.get("recording_pending"):
+                action = "Recover recording"
+            else:
+                continue
+            audio = (meta.get(k) for k in ("others_wav", "you_wav", "archived_mp3"))
+            if any(p and Path(p).is_file() and Path(p).stat().st_size > 44 for p in audio):
+                pending[path] = f"{action} — {path.name.removesuffix('_meta.json')}"
+        except (OSError, ValueError, TypeError):
+            logging.warning("Unable to inspect recording %s", path.name)
+    return pending
+
+
 class MeetingTrayApp:
     def __init__(self) -> None:
-        self.state = "idle"  # idle | recording | processing
+        self.state = "idle"
+        self._quitting = False
+        self._capture_warning = False
+        self._pending = _pending_recordings()
+        self._settings_path = DEFAULT_CONFIG.root_dir / "tray_settings.json"
+        self.capture_area = CaptureArea()
+        self._choosing_area = False
+        self._capture_keys: CaptureKeys | None = None
         self.capture_mic = True
         self.capture_screen = True
         self.auto_sync_notion = True
+        try:
+            settings = json.loads(self._settings_path.read_text(encoding="utf-8"))
+            for name in ("capture_mic", "capture_screen", "auto_sync_notion"):
+                if isinstance(settings, dict) and isinstance(settings.get(name), bool):
+                    setattr(self, name, settings[name])
+            if isinstance(settings, dict):
+                self.capture_area = CaptureArea.from_settings(settings.get("capture_area"))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            self.capture_screen = False
+            logging.warning("Could not load tray settings", exc_info=True)
         self.latest_note: Path | None = self._find_latest_note()
         self.latest_notion_url: str | None = self._extract_notion_url(self.latest_note)
         self._lock = threading.Lock()
@@ -264,6 +333,7 @@ class MeetingTrayApp:
 
         self._icons = {
             "idle": _make_icon_image("idle"),
+            "starting": _make_icon_image("processing"),
             "recording": _make_icon_image("recording"),
             "processing": _make_icon_image("processing"),
         }
@@ -315,6 +385,8 @@ class MeetingTrayApp:
     def _build_menu(self) -> pystray.Menu:
         def toggle_label(_item: Any) -> str:
             suffix = self._hotkey_suffix()
+            if self.state == "starting":
+                return "Cancel Recording Start"
             if self.state == "recording":
                 return f"Stop Recording{suffix}"
             if self.state == "processing":
@@ -328,11 +400,10 @@ class MeetingTrayApp:
                 default=True,  # Left-click tray icon directly toggles recording
                 enabled=lambda _item: self.state != "processing",
             ),
-            pystray.MenuItem(
-                "Snap Screenshot Now",
-                self._on_snap_screenshot,
-                enabled=lambda _item: self.state == "recording" and self._screen_monitor is not None,
-            ),
+            self._capture_item("Snap Screenshot Now", "manual"),
+            self._capture_item("Bookmark This View", "bookmark"),
+            self._capture_item("Flag Action With Screenshot", "action"),
+            self._capture_item("Pause Screenshots", "pause"),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 "Open Latest Note",
@@ -359,6 +430,12 @@ class MeetingTrayApp:
                 enabled=lambda _item: self.state == "idle"
                 and self._find_latest_recording_meta() is not None,
             ),
+            pystray.MenuItem(
+                "Unfinished Meetings",
+                pystray.Menu(self._recovery_items),
+                visible=lambda _item: bool(self._pending),
+                enabled=lambda _item: self.state == "idle",
+            ),
             pystray.MenuItem("Open Notes Folder", self._on_open_notes_folder),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
@@ -371,6 +448,11 @@ class MeetingTrayApp:
                 self._on_toggle_screen,
                 checked=lambda _item: self.capture_screen,
                 enabled=lambda _item: self.state == "idle",
+            ),
+            pystray.MenuItem(
+                "Capture Area",
+                pystray.Menu(self._area_items),
+                enabled=lambda _: self.state == "idle",
             ),
             pystray.MenuItem(
                 "Record Mic + Meeting",
@@ -388,6 +470,61 @@ class MeetingTrayApp:
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit", self._on_quit),
         )
+
+    def _area_items(self) -> list[pystray.MenuItem]:
+        def option(title: str, device: str, select: bool = False) -> pystray.MenuItem:
+            def activate() -> None:
+                if self.state != "idle":
+                    return
+                self._choosing_area = True
+                try:
+                    region = choose_region(monitors()[device]) if select else None
+                    if select and region is None:
+                        return
+                    self.capture_area = CaptureArea(device, region)
+                    self._save_settings()
+                except Exception as exc:
+                    self._notify("Capture Area Unavailable", str(exc))
+                finally:
+                    self._choosing_area = False
+
+            return pystray.MenuItem(
+                title, activate,
+                checked=lambda _: self.capture_area.device == device and bool(self.capture_area.region) == select,
+                radio=True,
+            )
+
+        items = [option("Primary monitor", "")]
+        for number, (device, (x, y, right, bottom)) in enumerate(monitors().items(), 1):
+            label = f"Display {number} ({right - x} × {bottom - y})"
+            items.append(option(label, device))
+            items.append(option(f"Select region on display {number}…", device, True))
+        return items
+
+    def _capture_item(self, label: str, kind: str) -> pystray.MenuItem:
+        def title(_item: Any) -> str:
+            mon = self._screen_monitor
+            caption = "Resume Screenshots" if kind == "pause" and mon and mon.paused else label
+            if self._capture_keys:
+                for key, action in self._capture_keys.registered.items():
+                    if kind == action:
+                        return f"{caption} (Ctrl+Alt+{chr(key)})"
+            return caption
+
+        return pystray.MenuItem(
+            title, lambda: self._capture_command(kind),
+            enabled=lambda _: self.state == "recording" and self._screen_monitor is not None
+            and (kind == "pause" or not self._screen_monitor.paused),
+        )
+
+    def _recovery_items(self) -> list[pystray.MenuItem]:
+        def item(path: Path, label: str) -> pystray.MenuItem:
+            def recover() -> None:
+                self._reprocess(path)
+
+            return pystray.MenuItem(label, recover)
+
+        return [item(path, label) for path, label in self._pending.items()]
 
     def _notify(self, title: str, message: str) -> None:
         try:
@@ -412,35 +549,36 @@ class MeetingTrayApp:
                 h, m = divmod(m, 60)
                 stamp = f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
                 hk = f" or {self.hotkey.registered_label}" if self.hotkey.registered_label else ""
-                self.icon.title = f"Recording [{stamp}] — Click{hk} to stop"
+                status = "Audio warning" if self._capture_warning else "Recording"
+                self.icon.title = f"{status} [{stamp}] — Click{hk} to stop"
 
     def toggle_recording(self) -> None:
         with self._lock:
+            if self._quitting or self._choosing_area:
+                return
             if self.state == "idle":
                 self._start_recording_locked()
-            elif self.state == "recording":
+            elif self.state in ("starting", "recording"):
                 self._stop_recording_locked()
             else:
                 self._notify("Meeting Note-Taker", "Still finishing previous meeting notes...")
 
     def _start_recording_locked(self) -> None:
         self._stop_event = threading.Event()
-        self._record_started_at = time.monotonic()
+        self._capture_warning = False
         platform = _detect_active_platform()
-        hk = f" or {self.hotkey.registered_label}" if self.hotkey.registered_label else ""
-        self._set_state("recording", f"Recording [00:00] — Click{hk} to stop")
+        self._set_state("starting", "Opening audio devices...")
         logging.info(
             "Starting recording (platform=%s, mic=%s, screen=%s)",
             platform,
             self.capture_mic,
             self.capture_screen,
         )
-        self._notify("Recording Started", f"Click tray icon{hk} when done.")
 
         worker = threading.Thread(
             target=self._record_and_process_worker,
             args=(platform, self._stop_event, self.capture_mic, self.capture_screen),
-            daemon=True,
+            daemon=False,
         )
         worker.start()
 
@@ -448,16 +586,41 @@ class MeetingTrayApp:
         if self._stop_event is not None:
             logging.info("Stop requested by user.")
             self._stop_event.set()
-            msg = (
-                "Processing audio + slides with Gemini AI..."
-                if DEFAULT_CONFIG.get_gemini_api_key()
-                else "Transcribing locally on RTX 4050..."
-            )
-            self._set_state("processing", msg)
+            self._set_state("processing", "Saving recording...")
+
+    def _recording_ready(self) -> None:
+        with self._lock:
+            if self.state != "starting" or self._quitting:
+                return
+            self._record_started_at = time.monotonic()
+            self._set_state("recording", "Recording — Click to stop")
+            self._notify("Recording Started", "Click the tray icon when done.")
+
+    def _audio_warning(self, message: str) -> None:
+        self._capture_warning = True
+        self._notify("Recording Audio Warning", message)
+
+    def _finish_work(self) -> None:
+        self._set_screen_monitor(None)
+        with self._lock:
+            self._stop_event = None
+            self._screen_monitor = None
+            if self._quitting:
+                self.icon.stop()
+            else:
+                self._pending = _pending_recordings()
+                self._set_state("idle", self._idle_tooltip())
 
     def _set_screen_monitor(self, monitor: Any) -> None:
         with self._lock:
+            if self._capture_keys:
+                self._capture_keys.stop_event.set()
+                self._capture_keys = None
             self._screen_monitor = monitor
+            if monitor is not None and sys.platform == "win32":
+                self._capture_keys = CaptureKeys(self._capture_command)
+                self._capture_keys.start()
+                self._capture_keys.ready.wait(timeout=1.0)
             try:
                 self.icon.update_menu()
             except Exception:
@@ -477,11 +640,18 @@ class MeetingTrayApp:
                 capture_mic=capture_mic,
                 capture_screen=capture_screen,
                 on_screen_monitor=self._set_screen_monitor,
+                capture_area=self.capture_area,
+                on_screen_warning=self._screen_warning,
                 stop_event=stop_event,
                 config=DEFAULT_CONFIG,
                 show_meter=False,
+                track_pending=True,
+                on_ready=self._recording_ready,
+                on_warning=self._audio_warning,
             )
             with self._lock:
+                if self._quitting:
+                    return
                 msg = (
                     "Analyzing voices + screenshots with Gemini AI..."
                     if DEFAULT_CONFIG.get_gemini_api_key()
@@ -489,54 +659,65 @@ class MeetingTrayApp:
                 )
                 self._set_state("processing", msg)
 
-            note_path = process_recording_session(
-                session.meta_path,
-                use_gemini=True,
-                use_ollama=True,
-                auto_title=True,
-                config=DEFAULT_CONFIG,
-            )
-            self.latest_note = note_path
-            logging.info("Notes generated: %s", note_path)
-
-            if self.auto_sync_notion and DEFAULT_CONFIG.get_notion_api_key():
-                with self._lock:
-                    self._set_state("processing", "Syncing note & screenshots to Notion...")
-                try:
-                    sync_res = sync_markdown_note_to_notion(note_path, config=DEFAULT_CONFIG)
-                    self.latest_notion_url = sync_res.url
-                    logging.info("Synced to Notion: %s", sync_res.url)
-                    self._notify(
-                        "Notes Ready & Synced to Notion",
-                        f"{note_path.stem} ({sync_res.uploaded_images} screenshot(s))",
-                    )
-                except Exception as sync_exc:
-                    logging.warning("Notion auto-sync failed: %s", sync_exc)
-                    self._notify(
-                        "Notes Saved Locally (Notion Sync Failed)",
-                        f"{note_path.name} — {sync_exc}",
-                    )
-            else:
-                self._notify("Meeting Notes Ready", f"Saved: {note_path.name}")
+            self._process_meeting(session.meta_path)
         except Exception as exc:
             logging.exception("Recording/processing pipeline failed")
             self._notify("Note-Taker Error", f"{type(exc).__name__}: {exc}")
         finally:
+            self._finish_work()
+
+    def _process_meeting(self, meta_path: Path) -> None:
+        note_path = process_recording_session(meta_path, config=DEFAULT_CONFIG)
+        self.latest_notion_url = self._extract_notion_url(note_path)
+        self.latest_note = note_path
+        logging.info("Notes generated: %s", note_path)
+
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if meta.get("transcript_retry"):
+            self._notify("Partial Transcript Saved", "Retry missing intervals under Unfinished Meetings.")
+            return
+
+        if self.auto_sync_notion and DEFAULT_CONFIG.get_notion_api_key():
             with self._lock:
-                self._stop_event = None
-                self._screen_monitor = None
-                self._set_state("idle", self._idle_tooltip())
+                self._set_state("processing", "Syncing note & screenshots to Notion...")
+            try:
+                sync_res = sync_markdown_note_to_notion(note_path, config=DEFAULT_CONFIG)
+                self.latest_notion_url = sync_res.url
+                logging.info("Synced to Notion: %s", sync_res.url)
+                self._notify(
+                    "Notes Ready & Synced to Notion",
+                    f"{note_path.stem} ({sync_res.uploaded_images} screenshot(s))",
+                )
+            except Exception as sync_exc:
+                logging.warning("Notion auto-sync failed: %s", sync_exc)
+                self._notify(
+                    "Notes Saved Locally (Notion Sync Failed)",
+                    f"{note_path.name} — {sync_exc}",
+                )
+        else:
+            self._notify("Meeting Notes Ready", f"Saved: {note_path.name}")
 
     def _on_toggle_clicked(self, _icon: Any, _item: Any) -> None:
         self.toggle_recording()
 
-    def _on_snap_screenshot(self, _icon: Any, _item: Any) -> None:
+    def _screen_warning(self, message: str) -> None:
+        self._notify("Screenshots Paused", message)
+        self.icon.update_menu()
+
+    def _capture_command(self, kind: str) -> None:
         mon = self._screen_monitor
-        if mon is not None:
-            cap = mon.capture_now(force=True)
-            if cap is not None:
-                logging.info("Manual screenshot snapped: %s", cap.filename)
-                self._notify("Screenshot Saved", f"Captured slide at {cap.timestamp_label}")
+        if self.state != "recording" or mon is None:
+            return
+        if kind == "pause":
+            mon.set_paused(not mon.paused)
+            self.icon.update_menu()
+            self._notify("Screenshots Paused" if mon.paused else "Screenshots Resumed", "Audio continues.")
+            return
+        cap = mon.capture_now(force=True, kind=kind)
+        if cap:
+            self._notify("Screenshot Saved", f"{kind.title()} at {cap.timestamp_label}")
+        elif not mon.paused:
+            self._notify("Capture Skipped", "Check the active window.")
 
     def _on_open_latest_note(self, _icon: Any, _item: Any) -> None:
         note = self._find_latest_note()
@@ -569,53 +750,47 @@ class MeetingTrayApp:
                 logging.exception("Manual Notion sync failed")
                 self._notify("Notion Sync Error", str(exc))
             finally:
-                with self._lock:
-                    self._set_state("idle", self._idle_tooltip())
+                self._finish_work()
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_reprocess_latest_recording(self, _icon: Any, _item: Any) -> None:
         meta_path = self._find_latest_recording_meta()
-        if not meta_path:
-            return
+        if meta_path:
+            self._reprocess(meta_path)
 
-        def _worker() -> None:
-            with self._lock:
-                if self.state != "idle":
-                    return
-                self._set_state("processing", "Re-processing latest recording with Gemini...")
+    def _reprocess(self, meta_path: Path) -> None:
+        with self._lock:
+            if self.state != "idle" or self._quitting:
+                return
+            self._set_state("processing", "Processing saved meeting...")
+
+        def worker() -> None:
             try:
-                note_path = process_recording_session(
-                    meta_path,
-                    use_gemini=True,
-                    use_ollama=True,
-                    auto_title=True,
-                    archive_audio=True,
-                    config=DEFAULT_CONFIG,
-                )
-                self.latest_note = note_path
-                if self.auto_sync_notion and DEFAULT_CONFIG.get_notion_api_key():
-                    with self._lock:
-                        self._set_state("processing", "Syncing note & screenshots to Notion...")
-                    sync_res = sync_markdown_note_to_notion(note_path, config=DEFAULT_CONFIG)
-                    self.latest_notion_url = sync_res.url
-                    self._notify(
-                        "Re-processed & Synced to Notion",
-                        f"{note_path.stem} ({sync_res.uploaded_images} screenshot(s))",
-                    )
-                else:
-                    self._notify("Re-processing Complete", f"Saved: {note_path.name}")
+                self._process_meeting(meta_path)
             except Exception as exc:
-                logging.exception("Re-processing latest recording failed")
+                logging.exception("Processing saved meeting failed")
                 self._notify("Re-process Error", str(exc))
             finally:
-                with self._lock:
-                    self._set_state("idle", self._idle_tooltip())
+                self._finish_work()
 
-        threading.Thread(target=_worker, daemon=True).start()
+        threading.Thread(target=worker, daemon=False).start()
+
+    def _save_settings(self) -> None:
+        try:
+            write_json_atomic(self._settings_path, {
+                "capture_area": {"device": self.capture_area.device, "region": self.capture_area.region},
+                "capture_screen": self.capture_screen,
+                "capture_mic": self.capture_mic,
+                "auto_sync_notion": self.auto_sync_notion,
+            })
+        except OSError:
+            logging.exception("Could not save tray settings")
+            self._notify("Settings Could Not Be Saved", "Your change applies until you quit.")
 
     def _on_toggle_notion_sync(self, _icon: Any, _item: Any) -> None:
         self.auto_sync_notion = not self.auto_sync_notion
+        self._save_settings()
         logging.info("Auto-sync to Notion toggled: %s", self.auto_sync_notion)
 
     def _on_open_notes_folder(self, _icon: Any, _item: Any) -> None:
@@ -645,10 +820,12 @@ class MeetingTrayApp:
 
     def _on_toggle_screen(self, _icon: Any, _item: Any) -> None:
         self.capture_screen = not self.capture_screen
+        self._save_settings()
         logging.info("Capture screen slides toggled: %s", self.capture_screen)
 
     def _on_toggle_mic(self, _icon: Any, _item: Any) -> None:
         self.capture_mic = not self.capture_mic
+        self._save_settings()
         logging.info("Capture mic toggled: %s", self.capture_mic)
 
     def _on_toggle_autostart(self, _icon: Any, _item: Any) -> None:
@@ -664,11 +841,24 @@ class MeetingTrayApp:
             self._notify("Note-Taker Error", f"Could not update startup shortcut: {exc}")
 
     def _on_quit(self, _icon: Any, _item: Any) -> None:
-        if self._stop_event is not None:
-            self._stop_event.set()
-        self._ticker_stop.set()
-        self.hotkey.stop()
-        self.icon.stop()
+        with self._lock:
+            self._quitting = True
+            self._ticker_stop.set()
+            self.hotkey.stop()
+            if self.state == "idle":
+                self.icon.stop()
+            elif self.state in ("starting", "recording"):
+                self._stop_recording_locked()
+            else:
+                self.icon.title = "Finishing current task before exiting..."
+
+    def _show_icon(self, icon: pystray.Icon) -> None:
+        icon.visible = True
+        if self._pending:
+            self._notify(
+                "Unfinished Meetings",
+                f"{len(self._pending)} recording(s) available. Right-click to resume.",
+            )
 
     def run(self) -> None:
         self.hotkey.start()
@@ -677,10 +867,11 @@ class MeetingTrayApp:
         ticker = threading.Thread(target=self._tooltip_ticker, daemon=True)
         ticker.start()
         logging.info("Meeting Note-Taker tray app started (hotkey=%s).", self.hotkey.registered_label)
-        self.icon.run()
+        self.icon.run(setup=self._show_icon)
 
 
 def main() -> int:
+    enable_dpi_awareness()
     _setup_logging()
     mutex = _acquire_single_instance_mutex()
     if mutex is None:

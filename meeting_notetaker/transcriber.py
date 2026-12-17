@@ -8,10 +8,11 @@ import json
 import os
 import sys
 import wave
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+import av
 import numpy as np
 
 from .config import AppConfig, DEFAULT_CONFIG
@@ -38,6 +39,29 @@ class TranscriptResult:
     segments: list[TranscriptSegment]
     json_path: Path
     txt_path: Path
+    missing_ranges: list[tuple[float, float]] = field(default_factory=list)
+
+    @property
+    def language_warning(self) -> str:
+        if self.model.endswith(".en"):
+            return "English-only Whisper model. Check any Arabic or mixed-language speech against the recording."
+        return ""
+
+    @property
+    def gap_warning(self) -> str:
+        if not self.missing_ranges:
+            return ""
+        intervals = ", ".join(
+            f"{format_timestamp(start)}–{format_timestamp(end)}"
+            for start, end in self.missing_ranges
+        )
+        return f"Partial transcript. Missing audio intervals: {intervals}."
+
+    def render_text(self) -> str:
+        if self.missing_ranges:
+            body = format_transcript_text(self.segments) if self.segments else ""
+            return f"{self.gap_warning}\n\n{body}"
+        return format_transcript_text(self.segments)
 
 
 def _add_nvidia_dll_paths() -> None:
@@ -77,6 +101,13 @@ def _is_effectively_silent(wav_path: Path, rms_threshold: float = 1e-4) -> bool:
         return False
 
 
+def _resolve_whisper_model(requested: str, models_dir: Path) -> str:
+    if requested == "distil-medium.en" and not (models_dir / requested / "model.bin").is_file():
+        if (models_dir / "distil-small.en" / "model.bin").is_file():
+            return "distil-small.en"
+    return requested
+
+
 def _load_whisper_model(
     model_name: str,
     device: str = "auto",
@@ -90,15 +121,10 @@ def _load_whisper_model(
     model_source = model_name
     local_only = False
     if models_dir is not None:
-        local_candidate = models_dir / model_name
+        local_candidate = models_dir / _resolve_whisper_model(model_name, models_dir)
         if local_candidate.is_dir() and (local_candidate / "model.bin").exists():
             model_source = str(local_candidate)
             local_only = True
-        elif model_name == "distil-medium.en":
-            fallback = models_dir / "distil-small.en"
-            if fallback.is_dir() and (fallback / "model.bin").exists():
-                model_source = str(fallback)
-                local_only = True
 
     candidates: list[tuple[str, str]] = []
     if device == "auto":
@@ -149,6 +175,39 @@ def _resample_float32(audio: np.ndarray, src_rate: int, dst_rate: int = 16000) -
     return np.interp(x_new, x_old, audio).astype(np.float32)
 
 
+def _load_archived_mp3_tracks(mp3_path: Path) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Decode an archived MP3 into (others_16k, you_16k) float32 tracks."""
+    with av.open(str(mp3_path), mode="r") as container:
+        audio_streams = [s for s in container.streams if s.type == "audio"]
+        if not audio_streams:
+            return None, None
+        stream = audio_streams[0]
+        cctx = getattr(stream, "cctx", stream)
+        is_stereo = cctx.channels >= 2
+        resampler = av.AudioResampler(
+            format="fltp",
+            layout="stereo" if is_stereo else "mono",
+            rate=16000,
+        )
+        left_chunks: list[np.ndarray] = []
+        right_chunks: list[np.ndarray] = []
+        for frame in container.decode(stream):
+            for rf in resampler.resample(frame):
+                arr = rf.to_ndarray()
+                left_chunks.append(arr[0].astype(np.float32))
+                if is_stereo and arr.shape[0] > 1:
+                    right_chunks.append(arr[1].astype(np.float32))
+        for rf in resampler.resample(None):
+            arr = rf.to_ndarray()
+            left_chunks.append(arr[0].astype(np.float32))
+            if is_stereo and arr.shape[0] > 1:
+                right_chunks.append(arr[1].astype(np.float32))
+
+    others = np.concatenate(left_chunks) if left_chunks else None
+    you = np.concatenate(right_chunks) if right_chunks else None
+    return others, you
+
+
 def _decode_audio_16k(audio_path: Path) -> np.ndarray:
     """Decode WAV or any media file (mp3/m4a/mp4/webm) to 16 kHz mono float32."""
     if audio_path.suffix.lower() == ".wav":
@@ -170,8 +229,6 @@ def _decode_audio_16k(audio_path: Path) -> np.ndarray:
             pass
 
     # Fallback via PyAV (compatible with PyAV 19+ without deprecated metadata_errors)
-    import av
-
     resampler = av.AudioResampler(format="fltp", layout="mono", rate=16000)
     chunks: list[np.ndarray] = []
     with av.open(str(audio_path), mode="r") as container:
@@ -271,8 +328,13 @@ def _transcribe_single_track(
     if audio_path.suffix.lower() == ".wav" and _is_effectively_silent(audio_path):
         return []
 
-    audio = _decode_audio_16k(audio_path)
-    if audio.size == 0:
+    return _transcribe_samples(model, _decode_audio_16k(audio_path), speaker, language)
+
+
+def _transcribe_samples(
+    model: Any, audio: np.ndarray, speaker: str, language: str
+) -> list[TranscriptSegment]:
+    if audio.size == 0 or np.max(np.abs(audio)) < 1e-4:
         return []
 
     use_silero_vad = _has_onnxruntime()
@@ -386,7 +448,20 @@ def _save_transcript_files(
         "segments": [asdict(s) for s in result.segments],
     }
     result.json_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    result.txt_path.write_text(format_transcript_text(result.segments), encoding="utf-8")
+    warning = f"{result.language_warning}\n\n" if result.language_warning else ""
+    result.txt_path.write_text(warning + result.render_text(), encoding="utf-8")
+
+
+def _transcribe_archive(model: Any, path: Path, language: str) -> list[TranscriptSegment]:
+    """Note-taker stores the meeting on the left and the microphone on the right."""
+    others, mic = _load_archived_mp3_tracks(path)
+    if others is None:
+        raise ValueError("Archive has no readable audio.")
+    if mic is None:
+        return _transcribe_samples(model, others, "Speaker", language)
+    segments = _transcribe_samples(model, others, "Others", language)
+    segments.extend(_transcribe_samples(model, mic, "You", language))
+    return sorted(segments, key=lambda segment: segment.start)
 
 
 def transcribe_session(
@@ -400,7 +475,7 @@ def transcribe_session(
     config.ensure_dirs()
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
 
-    chosen_model = model_name or config.whisper_model
+    chosen_model = _resolve_whisper_model(model_name or config.whisper_model, config.models_dir)
     chosen_device = device or config.device
     chosen_compute = compute_type or config.compute_type
 
@@ -413,48 +488,31 @@ def transcribe_session(
     )
     print(f"Transcribing on {device_used.upper()}...")
 
-    segments: list[TranscriptSegment] = []
-    others_raw = meta.get("others_wav")
-    you_raw = meta.get("you_wav")
-    others_wav = Path(others_raw) if others_raw else None
-    you_wav = Path(you_raw) if you_raw else None
-    archived_raw = meta.get("archived_mp3")
+    tracks = []
+    for key, speaker in (("others_wav", "Others"), ("you_wav", "You")):
+        if meta.get(key) and Path(meta[key]).is_file():
+            tracks.append((Path(meta[key]), speaker))
 
-    if others_wav and others_wav.exists():
-        try:
-            segments.extend(
-                _transcribe_single_track(model, others_wav, "Others", config.language)
-            )
-        except RuntimeError as exc:
-            if device_used == "cuda" and chosen_device == "auto":
-                print(
-                    f"CUDA runtime failed during decode ({exc}); retrying on CPU (int8)...",
-                    file=sys.stderr,
-                )
-                model, device_used = _load_whisper_model(
-                    chosen_model,
-                    device="cpu",
-                    compute_type="int8",
-                    models_dir=config.models_dir,
-                )
-                segments.extend(
-                    _transcribe_single_track(
-                        model, others_wav, "Others", config.language
-                    )
-                )
-            else:
-                raise
+    def decode() -> list[TranscriptSegment]:
+        if not tracks and meta.get("archived_mp3"):
+            return _transcribe_archive(model, Path(meta["archived_mp3"]), config.language)
+        if not tracks:
+            raise ValueError("No recording tracks available for transcription.")
+        segments = []
+        for path, speaker in tracks:
+            segments.extend(_transcribe_single_track(model, path, speaker, config.language))
+        return segments
 
-    if you_wav and you_wav.exists():
-        segments.extend(
-            _transcribe_single_track(model, you_wav, "You", config.language)
+    try:
+        segments = decode()
+    except RuntimeError as exc:
+        if device_used != "cuda" or chosen_device != "auto":
+            raise
+        print(f"CUDA decode failed ({exc}); retrying on CPU (int8)...", file=sys.stderr)
+        model, device_used = _load_whisper_model(
+            chosen_model, device="cpu", compute_type="int8", models_dir=config.models_dir
         )
-    elif (not others_wav or not others_wav.exists()) and archived_raw:
-        arch_path = Path(archived_raw)
-        if arch_path.exists():
-            segments.extend(
-                _transcribe_single_track(model, arch_path, "Speaker", config.language)
-            )
+        segments = decode()
 
     # Free Whisper GPU VRAM before Ollama loads its LLM on the RTX 4050
     del model
@@ -496,7 +554,7 @@ def transcribe_audio_file(
     if not audio_path.exists():
         raise FileNotFoundError(f"Audio file not found: {audio_path}")
 
-    chosen_model = model_name or config.whisper_model
+    chosen_model = _resolve_whisper_model(model_name or config.whisper_model, config.models_dir)
     chosen_device = device or config.device
     chosen_compute = compute_type or config.compute_type
 
@@ -578,4 +636,5 @@ def load_transcript_json(json_path: Path) -> TranscriptResult:
         segments=segments,
         json_path=json_path,
         txt_path=json_path.with_suffix(".txt"),
+        missing_ranges=[(start, end) for start, end in data.get("missing_ranges", [])],
     )

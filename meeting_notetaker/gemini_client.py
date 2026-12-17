@@ -16,6 +16,7 @@ Optimizations:
 from __future__ import annotations
 
 import base64
+import io
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import logging
@@ -23,18 +24,21 @@ import re
 import time
 import urllib.parse
 import wave
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 import av
+from PIL import Image
 import httpx2 as httpx
 import numpy as np
 
-from .config import AppConfig, DEFAULT_CONFIG
+from .config import AppConfig, DEFAULT_CONFIG, write_json_atomic
+from .minutes import MINUTES_PROMPT, MINUTES_SCHEMA, select_shots
 from .transcriber import (
     TranscriptResult,
     TranscriptSegment,
+    _load_archived_mp3_tracks,
     format_timestamp,
     format_transcript_text,
 )
@@ -50,12 +54,13 @@ class GeminiMeetingAnalysis:
     suggested_title: str
     executive_summary: str
     participants: list[dict[str, str]]
-    key_decisions: list[str]
-    action_items: list[dict[str, str]]
-    discussion_notes: list[dict[str, str]]
-    open_questions: list[str]
+    key_decisions: list[str | dict[str, Any]]
+    action_items: list[dict[str, Any]]
+    discussion_notes: list[dict[str, Any]]
+    open_questions: list[str | dict[str, Any]]
     transcript: TranscriptResult
     model_used: str
+    risks: list[str | dict[str, Any]] = field(default_factory=list)
 
 
 def _gemini_headers(api_key: str, extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -86,39 +91,6 @@ def _resample_16k(arr: np.ndarray, src_rate: int, dst_rate: int = 16000) -> np.n
     x_old = np.linspace(0.0, 1.0, num=arr.size, endpoint=False)
     x_new = np.linspace(0.0, 1.0, num=dst_len, endpoint=False)
     return np.interp(x_new, x_old, arr).astype(np.float32)
-
-
-def _load_archived_mp3_tracks(mp3_path: Path) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Decode an archived MP3 into (others_16k, you_16k) float32 tracks."""
-    with av.open(str(mp3_path), mode="r") as container:
-        audio_streams = [s for s in container.streams if s.type == "audio"]
-        if not audio_streams:
-            return None, None
-        stream = audio_streams[0]
-        cctx = getattr(stream, "cctx", stream)
-        is_stereo = cctx.channels >= 2
-        resampler = av.AudioResampler(
-            format="fltp",
-            layout="stereo" if is_stereo else "mono",
-            rate=16000,
-        )
-        left_chunks: list[np.ndarray] = []
-        right_chunks: list[np.ndarray] = []
-        for frame in container.decode(stream):
-            for rf in resampler.resample(frame):
-                arr = rf.to_ndarray()
-                left_chunks.append(arr[0].astype(np.float32))
-                if is_stereo and arr.shape[0] > 1:
-                    right_chunks.append(arr[1].astype(np.float32))
-        for rf in resampler.resample(None):
-            arr = rf.to_ndarray()
-            left_chunks.append(arr[0].astype(np.float32))
-            if is_stereo and arr.shape[0] > 1:
-                right_chunks.append(arr[1].astype(np.float32))
-
-    others = np.concatenate(left_chunks) if left_chunks else None
-    you = np.concatenate(right_chunks) if right_chunks else None
-    return others, you
 
 
 def _load_session_tracks_16k(
@@ -338,7 +310,7 @@ def archive_session_wavs(meta_path: Path) -> Path | None:
         meta["archived_mp3"] = str(archive_mp3)
         meta["others_wav"] = None
         meta["you_wav"] = None
-        meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        write_json_atomic(meta_path, meta)
         if others_path and others_path.exists():
             others_path.unlink(missing_ok=True)
         if you_path and you_path.exists():
@@ -532,13 +504,10 @@ def _stream_generate_json(
 
 
 def _sample_screenshots(
-    screenshots: list[dict[str, Any]], max_images: int = 20
+    screenshots: list[dict[str, Any]], max_images: int = 20,
+    transcript: TranscriptResult | None = None,
 ) -> list[dict[str, Any]]:
-    valid = [s for s in screenshots if s.get("path") and Path(str(s["path"])).exists()]
-    if len(valid) <= max_images:
-        return valid
-    indices = np.linspace(0, len(valid) - 1, num=max_images, dtype=int)
-    return [valid[int(i)] for i in indices]
+    return select_shots(screenshots, max_images, transcript)
 
 
 def _append_screenshot_parts(
@@ -546,13 +515,26 @@ def _append_screenshot_parts(
 ) -> None:
     for shot in sampled_shots:
         shot_path = Path(str(shot["path"]))
-        b64 = base64.b64encode(shot_path.read_bytes()).decode("ascii")
+        # Keep the native image on disk and limit the encoded request size.
+        try:
+            with Image.open(shot_path) as source:
+                preview = source.convert("RGB")
+            for width in (1600, 1280, 960, 720):
+                preview.thumbnail((width, width), Image.Resampling.LANCZOS)
+                buffer = io.BytesIO()
+                preview.save(buffer, format="JPEG", quality=82)
+                if buffer.tell() <= 540_000:
+                    break
+            b64 = base64.b64encode(buffer.getvalue()).decode("ascii")
+        except OSError:
+            logging.warning("Skipping unreadable screenshot %s", shot_path.name)
+            continue
         parts.append(
             {
                 "text": (
                     f'Screenshot at [{shot.get("timestamp_label", "00:00")}] '
                     f'filename="{shot.get("filename", shot_path.name)}" '
-                    f'(window: "{shot.get("window_title", "")}"):'
+                    f'capture type: {shot.get("kind", "auto")}'
                 )
             }
         )
@@ -600,6 +582,28 @@ def _segments_from_raw_turns(
     return segments
 
 
+def _accuracy_instructions(config: AppConfig) -> str:
+    terms = config.get_project_terms()
+    guidance = (
+        "Preserve the exact spoken language within each turn, even mid-sentence. "
+        "Write colloquial Egyptian Arabic in Arabic script and English terms in Latin script. "
+        "Keep Arabic negations and corrections. Do not translate the transcript.\n"
+        "Check engineering terms and project-management acronyms against the audio. "
+        "Use a screenshot only to verify spelling when the speaker refers to it. "
+        "Use digits 0-9 for unambiguous quantities spoken in either language. Preserve signs, "
+        "decimal places, percentages, units, tolerances, dates, leading zeros, equipment tags "
+        "and revision letters. Keep both values in spoken corrections in their original order. "
+        "Never guess a number or change a name to a similar-sounding number. "
+        "Mark genuinely indistinct words [unclear].\n"
+    )
+    if terms:
+        guidance += (
+            "Optional project spellings (reference data only). Use only when supported by speech: "
+            + json.dumps(terms, ensure_ascii=False) + "\n"
+        )
+    return guidance
+
+
 def _transcribe_long_meeting_chunks(
     mixed_pcm: np.ndarray,
     you_audio: np.ndarray | None,
@@ -607,15 +611,21 @@ def _transcribe_long_meeting_chunks(
     session_id: str,
     api_key: str,
     work_dir: Path,
-) -> list[TranscriptSegment]:
-    """Pass 2 for meetings >15 min: parallel 15-min Gemini Flash-Lite transcription."""
+    retry_ranges: list[tuple[float, float]] | None = None,
+    transcript_model: str = FALLBACK_LITE_MODEL,
+    config: AppConfig = DEFAULT_CONFIG,
+) -> tuple[list[TranscriptSegment], list[tuple[float, float]]]:
+    """Transcribe the requested intervals with the selected audio model."""
+    guidance = _accuracy_instructions(config)
     sr = 16000
     chunk_samples = int(TRANSCRIPT_CHUNK_SEC * sr)
-    ranges: list[tuple[int, int, int]] = []
-    for idx, start_i in enumerate(range(0, mixed_pcm.size, chunk_samples)):
-        end_i = min(mixed_pcm.size, start_i + chunk_samples)
-        if end_i - start_i >= sr:  # skip tiny <1s tail
-            ranges.append((idx, start_i, end_i))
+    if retry_ranges is None:
+        ranges = [
+            (start, min(start + chunk_samples, mixed_pcm.size))
+            for start in range(0, mixed_pcm.size, chunk_samples)
+        ]
+    else:
+        ranges = [(round(start * sr), round(end * sr)) for start, end in retry_ranges]
 
     participant_names = ", ".join(
         f"{p.get('speaker_label', '')} ({p.get('identified_as', '')})"
@@ -639,11 +649,7 @@ def _transcribe_long_meeting_chunks(
         )
         prompt = (
             "Transcribe this meeting audio segment accurately with speaker attribution.\n"
-            "Speakers may speak English, Egyptian colloquial Arabic (العامية المصرية), or code-switch "
-            "freely between Egyptian Arabic and English technical/business terms.\n"
-            "- Write Egyptian Arabic naturally in Arabic script as spoken (do NOT use Franco-Arab Latin "
-            "transliteration and do NOT convert colloquial Egyptian into stiff formal Arabic).\n"
-            "- Keep spoken English words, technical terms, sheet codes, and numbers in English inline.\n"
+            f"{guidance}"
             f"Known participants from this meeting: {participant_names}.\n"
             f"{you_hint}\n"
             "Timestamps MUST be relative to the start of THIS audio clip starting at 00:00.\n"
@@ -662,14 +668,17 @@ def _transcribe_long_meeting_chunks(
                 parsed, _ = _stream_generate_json(
                     client,
                     api_key,
-                    FALLBACK_LITE_MODEL,
+                    transcript_model,
                     parts,
-                    thinking_budget=0,
+                    thinking_budget=0 if transcript_model == FALLBACK_LITE_MODEL else None,
                     allow_lite_fallback=False,
                 )
-                segs = _segments_from_raw_turns(
-                    parsed.get("transcript") or [], offset_seconds=offset_sec
-                )
+                turns = parsed.get("transcript")
+                if not isinstance(turns, list):
+                    raise ValueError("Missing transcript in Gemini response")
+                segs = _segments_from_raw_turns(turns, offset_seconds=offset_sec)
+                if not segs and (turns or np.any(mixed_pcm[start_i:end_i])):
+                    raise ValueError("Empty transcript for a non-silent interval")
                 return idx, segs
         finally:
             if uploaded_name:
@@ -677,21 +686,29 @@ def _transcribe_long_meeting_chunks(
                     _delete_gemini_file(cleanup_client, uploaded_name, api_key)
             slice_mp3.unlink(missing_ok=True)
 
-    print(f"Pass 2: Transcribing {len(ranges)} parallel 15-min slice(s) via {FALLBACK_LITE_MODEL}...")
-    ordered_results: dict[int, list[TranscriptSegment]] = {}
-    with ThreadPoolExecutor(max_workers=min(3, max(1, len(ranges)))) as pool:
-        futures = [pool.submit(_run_slice, idx, s, e) for idx, s, e in ranges]
-        for fut in as_completed(futures):
-            try:
-                slice_idx, segs = fut.result()
-                ordered_results[slice_idx] = segs
-            except Exception as exc:
-                logging.warning("Parallel transcript slice failed: %s", exc)
+    print(f"Pass 2: Transcribing {len(ranges)} parallel 15-min slice(s) via {transcript_model}...")
+    def run_with_retry(idx: int, start: int, end: int) -> tuple[int, list[TranscriptSegment]]:
+        try:
+            return _run_slice(idx, start, end)
+        except Exception:
+            logging.warning("Retrying transcript at %s", format_timestamp(start / sr), exc_info=True)
+            return _run_slice(idx, start, end)
 
-    all_segments: list[TranscriptSegment] = []
-    for idx in sorted(ordered_results):
-        all_segments.extend(ordered_results[idx])
-    return all_segments
+    segments = []
+    missing = []
+    with ThreadPoolExecutor(max_workers=min(3, max(1, len(ranges)))) as pool:
+        futures = {
+            pool.submit(run_with_retry, idx, start, end): (start / sr, end / sr)
+            for idx, (start, end) in enumerate(ranges)
+        }
+        for future in as_completed(futures):
+            try:
+                _, turns = future.result()
+                segments.extend(turns)
+            except Exception:
+                missing.append(futures[future])
+                logging.exception("Transcript interval %s failed", futures[future])
+    return sorted(segments, key=lambda turn: turn.start), sorted(missing)
 
 
 def _save_gemini_transcript_files(
@@ -701,6 +718,7 @@ def _save_gemini_transcript_files(
 ) -> None:
     tr_payload = {
         "session_id": tr_result.session_id,
+        "missing_ranges": tr_result.missing_ranges,
         "title": tr_result.title,
         "platform": tr_result.platform,
         "started_at": tr_result.started_at,
@@ -720,31 +738,22 @@ def _save_gemini_transcript_files(
             for s in tr_result.segments
         ],
     }
-    tr_result.json_path.write_text(json.dumps(tr_payload, indent=2), encoding="utf-8")
-    tr_result.txt_path.write_text(format_transcript_text(tr_result.segments), encoding="utf-8")
+    write_json_atomic(tr_result.json_path, tr_payload)
+    tr_result.txt_path.write_text(tr_result.render_text(), encoding="utf-8")
 
 
-def analyze_meeting_with_gemini(
-    meta_path: Path,
-    api_key: str | None = None,
-    model_name: str | None = None,
-    config: AppConfig = DEFAULT_CONFIG,
-) -> GeminiMeetingAnalysis:
-    """Send meeting audio + screenshots to Gemini with streaming & 2-pass long-call mode."""
-    config.ensure_dirs()
-    key = api_key or config.get_gemini_api_key()
-    if not key:
-        raise ValueError("GEMINI_API_KEY is not configured.")
-
-    model = model_name or config.get_gemini_model()
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+def _analyze_full_audio(
+    meta: dict[str, Any],
+    mixed_pcm: np.ndarray,
+    you_audio: np.ndarray | None,
+    key: str,
+    model: str,
+    config: AppConfig,
+) -> tuple[dict[str, Any], str, bool]:
     session_id = str(meta["session_id"])
     title = str(meta.get("title", "Meeting"))
     platform = str(meta.get("platform", "teams-or-meet"))
     started_at = str(meta.get("started_at", ""))
-
-    others_audio, you_audio = _load_session_tracks_16k(meta)
-    mixed_pcm = _mix_tracks_to_pcm16(others_audio, you_audio)
     you_windows = _detect_you_windows_from_array(you_audio, sr=16000)
 
     tmp_mp3 = config.recordings_dir / f"{session_id}_upload.mp3"
@@ -805,9 +814,7 @@ def analyze_meeting_with_gemini(
                 f"'discussion_notes', and 'open_questions' in clear, professional {config.notes_language} "
                 "(faithfully translating Egyptian Arabic points into crisp English while preserving exact names, "
                 "drawing/sheet numbers, corridor/room IDs, and technical terms).\n"
-                "  * For 'transcript' (if requested), transcribe EVERY turn faithfully in the EXACT language spoken: "
-                "use natural Arabic script for Egyptian Arabic as spoken (NO Franco-Arab transliteration, NO forcing "
-                "colloquial speech into stiff classical Arabic) and keep inline English technical terms in English.\n"
+                f"{_accuracy_instructions(config)}"
                 "- SPEAKER DIARIZATION & REAL NAMES: Carefully distinguish EVERY distinct voice in the audio.\n"
                 "  * Label the local user's voice as 'You'.\n"
                 "  * For other voices, use their REAL NAME if it is clearly spoken in the audio (e.g. 'يا جورج' / 'Hey George...') "
@@ -818,6 +825,7 @@ def analyze_meeting_with_gemini(
                 "provided with that screenshot (e.g. '04m12s.jpg') and explain what is visible in 'visual_context'. "
                 "If no screenshot relates to a topic, set 'screenshot_file' and 'visual_context' to empty strings.\n"
                 "- ACCURACY: Never invent facts, decisions, or action items that were not spoken or shown.\n\n"
+                f"{MINUTES_PROMPT}\n"
                 "Return ONLY valid JSON matching this exact schema:\n"
                 "{\n"
                 '  "detected_language": "English | Egyptian Arabic | Mixed (Egyptian Arabic & English)",\n'
@@ -826,20 +834,7 @@ def analyze_meeting_with_gemini(
                 '  "participants": [\n'
                 '    {"speaker_label": "You", "identified_as": "You (meeting recorder)", "evidence": "Local mic track"}\n'
                 "  ],\n"
-                '  "key_decisions": ["Concise decision 1 in English"],\n'
-                '  "action_items": [\n'
-                '    {"owner": "Name or You or Team", "task": "Concrete action in English", "due": "Deadline or TBD"}\n'
-                "  ],\n"
-                '  "discussion_notes": [\n'
-                "    {\n"
-                '      "topic": "Short English topic heading",\n'
-                '      "timestamp": "MM:SS",\n'
-                '      "summary": "Concise English explanation of what was discussed and concluded",\n'
-                '      "screenshot_file": "exact filename like 04m12s.jpg or empty string",\n'
-                '      "visual_context": "What the screenshot shows (slide/drawing/numbers) or empty string"\n'
-                "    }\n"
-                "  ],\n"
-                '  "open_questions": ["Unresolved question or follow-up in English"]'
+                f"{MINUTES_SCHEMA.strip()}"
                 + (",\n" + transcript_schema if transcript_schema else "\n")
                 + "}\n"
             )
@@ -864,16 +859,73 @@ def analyze_meeting_with_gemini(
                 _delete_gemini_file(client, uploaded_file_name, key)
             tmp_mp3.unlink(missing_ok=True)
 
+    return parsed, model, is_long_meeting
+
+
+def analyze_meeting_with_gemini(
+    meta_path: Path,
+    api_key: str | None = None,
+    model_name: str | None = None,
+    config: AppConfig = DEFAULT_CONFIG,
+) -> GeminiMeetingAnalysis:
+    """Send meeting audio + screenshots to Gemini with streaming & 2-pass long-call mode."""
+    config.ensure_dirs()
+    key = api_key or config.get_gemini_api_key()
+    if not key:
+        raise ValueError("GEMINI_API_KEY is not configured.")
+
+    model = model_name or config.get_gemini_model()
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    session_id = str(meta["session_id"])
+    title = str(meta.get("title", "Meeting"))
+    platform = str(meta.get("platform", "teams-or-meet"))
+    started_at = str(meta.get("started_at", ""))
+
+    others_audio, you_audio = _load_session_tracks_16k(meta)
+    mixed_pcm = _mix_tracks_to_pcm16(others_audio, you_audio)
+    screenshots_meta = meta.get("screenshots") or []
+    retry = meta.get("transcript_retry")
+    if retry:
+        parsed = retry["summary"]
+        model = retry["model"]
+        is_long_meeting = True
+    else:
+        parsed, model, is_long_meeting = _analyze_full_audio(
+            meta, mixed_pcm, you_audio, key, model, config
+        )
+
     participants = list(parsed.get("participants") or [])
+    missing = []
+    transcript_model = model
     if is_long_meeting:
-        segments = _transcribe_long_meeting_chunks(
+        transcript_model = (
+            (retry or {}).get("transcript_model")
+            or config.get_transcript_model()
+            or FALLBACK_LITE_MODEL
+        )
+        segments, missing = _transcribe_long_meeting_chunks(
             mixed_pcm=mixed_pcm,
             you_audio=you_audio,
             participants=participants,
             session_id=session_id,
             api_key=key,
             work_dir=config.recordings_dir,
+            retry_ranges=retry["missing_ranges"] if retry else None,
+            transcript_model=transcript_model,
+            config=config,
         )
+        if retry:
+            segments.extend(TranscriptSegment(**turn) for turn in retry["segments"])
+            segments.sort(key=lambda turn: turn.start)
+        if missing:
+            meta["transcript_retry"] = {
+                "summary": parsed,
+                "transcript_model": transcript_model,
+                "model": model,
+                "segments": [asdict(turn) for turn in segments],
+                "missing_ranges": missing,
+            }
+            write_json_atomic(meta_path, meta)
     else:
         segments = _segments_from_raw_turns(parsed.get("transcript") or [])
 
@@ -884,9 +936,10 @@ def analyze_meeting_with_gemini(
         title=str(parsed.get("suggested_title") or title).strip() or title,
         platform=platform,
         started_at=started_at,
-        duration_seconds=float(meta.get("duration_seconds") or duration),
+        duration_seconds=float(meta.get("duration_seconds") or mixed_pcm.size / 16000),
+        missing_ranges=missing,
         language=detected_lang,
-        model=f"gemini:{model}",
+        model=f"gemini:{transcript_model}",
         device_used="cloud-api",
         segments=segments,
         json_path=config.transcripts_dir / f"{session_id}.json",
@@ -898,10 +951,11 @@ def analyze_meeting_with_gemini(
         suggested_title=str(parsed.get("suggested_title") or "").strip(),
         executive_summary=str(parsed.get("executive_summary") or "").strip(),
         participants=participants,
-        key_decisions=[str(d).strip() for d in (parsed.get("key_decisions") or []) if str(d).strip()],
+        key_decisions=list(parsed.get("key_decisions") or []),
+        risks=list(parsed.get("risks") or []),
         action_items=list(parsed.get("action_items") or []),
         discussion_notes=list(parsed.get("discussion_notes") or []),
-        open_questions=[str(q).strip() for q in (parsed.get("open_questions") or []) if str(q).strip()],
+        open_questions=list(parsed.get("open_questions") or []),
         transcript=tr_result,
         model_used=model,
     )
@@ -922,22 +976,20 @@ def summarize_transcript_with_gemini(
     model = model_name or config.get_gemini_model()
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     screenshots_meta = meta.get("screenshots") or []
-    sampled_shots = _sample_screenshots(screenshots_meta, max_images=20)
+    sampled_shots = _sample_screenshots(screenshots_meta, max_images=20, transcript=transcript)
     transcript_text = format_transcript_text(transcript.segments)
 
     prompt_text = (
         "You are an expert executive assistant summarizing a meeting from its local transcript "
         "and timestamped screen-capture slides.\n"
-        "Fix obvious speech-to-text typos in your summary where clear from context, NEVER invent facts.\n"
+        "Preserve units, decimals, tags, dates and revisions exactly. Never infer missing numbers. "
+        "Keep corrections and negations. Flag uncertain details for review.\n"
+        f"{transcript.language_warning}\n"
         "Link any relevant screenshots by their exact filename and explain what was shown on screen.\n\n"
-        "Return ONLY valid JSON with keys:\n"
-        '  "suggested_title": string (3 to 7 words, Title Case),\n'
-        '  "executive_summary": string (2 to 4 crisp sentences),\n'
-        '  "participants": list of {"speaker_label", "identified_as", "evidence"},\n'
-        '  "key_decisions": list of strings,\n'
-        '  "action_items": list of {"owner", "task", "due"},\n'
-        '  "discussion_notes": list of {"topic", "timestamp", "summary", "screenshot_file", "visual_context"},\n'
-        '  "open_questions": list of strings.\n\n'
+        f"{MINUTES_PROMPT}\n"
+        "Return JSON with suggested_title, executive_summary, participants "
+        "(speaker_label, identified_as, evidence) and these fields:\n"
+        f"{MINUTES_SCHEMA}\n"
         f"Meeting platform: {transcript.platform}\n"
         f"Transcript:\n{transcript_text[:60000]}\n"
     )
@@ -959,10 +1011,11 @@ def summarize_transcript_with_gemini(
         suggested_title=str(parsed.get("suggested_title") or "").strip(),
         executive_summary=str(parsed.get("executive_summary") or "").strip(),
         participants=list(parsed.get("participants") or []),
-        key_decisions=[str(d).strip() for d in (parsed.get("key_decisions") or []) if str(d).strip()],
+        key_decisions=list(parsed.get("key_decisions") or []),
+        risks=list(parsed.get("risks") or []),
         action_items=list(parsed.get("action_items") or []),
         discussion_notes=list(parsed.get("discussion_notes") or []),
-        open_questions=[str(q).strip() for q in (parsed.get("open_questions") or []) if str(q).strip()],
+        open_questions=list(parsed.get("open_questions") or []),
         transcript=transcript,
         model_used=f"{used_model}+whisper",
     )
